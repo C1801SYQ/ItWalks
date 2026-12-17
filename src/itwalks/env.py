@@ -9,6 +9,7 @@ import mujoco
 import numpy as np
 
 from itwalks.registry import ObjectSpec, get_object_spec
+from itwalks.rewards import RewardContext, evaluate_reward, load_reward_fn
 from itwalks.scene_builder import (
     build_single_object_model,
     compute_object_observation,
@@ -51,8 +52,15 @@ class ItWalksEnv(gym.Env):
         self.act_dim = len(self.obj_slice.actuator_ids)
         self.prev_action = np.zeros(self.act_dim, dtype=np.float32)
         self.step_count = 0
-        self.prev_x = 0.0
+        self.prev_pos = np.zeros(3, dtype=np.float64)
         self.start_x = 0.0
+        self._reward_fn = load_reward_fn(self.spec_obj)
+
+        yaw_rad = np.deg2rad(self.spec_obj.spawn_yaw)
+        # Body-local unit vector that points along world +X at spawn orientation.
+        self._spawn_forward_local = np.array(
+            [np.cos(yaw_rad), -np.sin(yaw_rad), 0.0], dtype=np.float64
+        )
 
         # Compute exact observation dimension via a dummy forward pass.
         mujoco.mj_resetData(self.model, self.data)
@@ -81,8 +89,7 @@ class ItWalksEnv(gym.Env):
         return compute_object_observation(self.model, self.data, self.obj_slice, self.prev_action)
 
     def _root_pos(self) -> np.ndarray:
-        adr = self.obj_slice.root_qpos_adr
-        return self.data.qpos[adr : adr + 3].copy()
+        return self.data.subtree_com[self.obj_slice.root_body_id].copy()
 
     def reset(
         self,
@@ -107,7 +114,7 @@ class ItWalksEnv(gym.Env):
         self.step_count = 0
         pos = self._root_pos()
         self.start_x = float(pos[0])
-        self.prev_x = float(pos[0])
+        self.prev_pos = pos.copy()
 
         return self._get_obs(), {"distance_x": 0.0}
 
@@ -120,16 +127,27 @@ class ItWalksEnv(gym.Env):
         ctrl = map_normalized_action(self.obj_slice, action)
         self.data.ctrl[self.obj_slice.actuator_ids] = ctrl
 
+        bad_warnings_before = (
+            int(self.data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number)
+            + int(self.data.warning[mujoco.mjtWarning.mjWARN_BADQVEL].number)
+            + int(self.data.warning[mujoco.mjtWarning.mjWARN_BADQPOS].number)
+        )
         unstable = False
         for _ in range(self.frame_skip):
             mujoco.mj_step(self.model, self.data)
-            if not (
+            bad_warnings_now = (
+                int(self.data.warning[mujoco.mjtWarning.mjWARN_BADQACC].number)
+                + int(self.data.warning[mujoco.mjtWarning.mjWARN_BADQVEL].number)
+                + int(self.data.warning[mujoco.mjtWarning.mjWARN_BADQPOS].number)
+            )
+            if bad_warnings_now > bad_warnings_before or not (
                 np.all(np.isfinite(self.data.qpos)) and np.all(np.isfinite(self.data.qvel))
             ):
                 unstable = True
                 break
 
         self.step_count += 1
+        prev_action = self.prev_action
         self.prev_action = action.copy()
 
         if unstable:
@@ -137,18 +155,46 @@ class ItWalksEnv(gym.Env):
             return obs, -5.0, True, False, {"distance_x": 0.0, "unstable": True}
 
         pos = self._root_pos()
+        prev_pos = self.prev_pos
+        self.prev_pos = pos.copy()
+
         curr_x = float(pos[0])
         curr_y = float(pos[1])
         curr_z = float(pos[2])
 
-        forward_vel = (curr_x - self.prev_x) / self.dt
-        self.prev_x = curr_x
+        forward_vel = (curr_x - float(prev_pos[0])) / self.dt
+        lateral_vel = (curr_y - float(prev_pos[1])) / self.dt
 
-        ctrl_cost = self.spec_obj.ctrl_cost_weight * float(np.sum(np.square(action)))
-        lateral_cost = self.spec_obj.lateral_cost_weight * abs(curr_y)
-        reward = float(forward_vel - ctrl_cost - lateral_cost)
+        quat = self.data.qpos[self.obj_slice.root_qpos_adr + 3 : self.obj_slice.root_qpos_adr + 7]
+        mat = np.zeros(9, dtype=np.float64)
+        mujoco.mju_quat2Mat(mat, quat)
+        root_rot = mat.reshape(3, 3)
+        upright = float(root_rot[2, 2])
+        heading_cos = float((root_rot @ self._spawn_forward_local)[0])
 
-        terminated = bool(curr_z > 12.0 or abs(curr_x) > 100.0)
+        ctx = RewardContext(
+            model=self.model,
+            data=self.data,
+            obj_slice=self.obj_slice,
+            spec=self.spec_obj,
+            action=action,
+            prev_action=prev_action,
+            pos=pos,
+            prev_pos=prev_pos,
+            start_x=self.start_x,
+            dt=self.dt,
+            step_count=self.step_count,
+            forward_vel=forward_vel,
+            lateral_vel=lateral_vel,
+            root_rot=root_rot,
+            upright=upright,
+            heading_cos=heading_cos,
+            joint_pos=self.data.qpos[self.obj_slice.joint_qpos_adrs].copy(),
+            joint_vel=self.data.qvel[self.obj_slice.joint_qvel_adrs].copy(),
+        )
+        reward, custom_terminated, extra_info = evaluate_reward(self._reward_fn, ctx)
+
+        terminated = bool(custom_terminated or curr_z > 12.0 or abs(curr_x) > 100.0)
         truncated = bool(self.step_count >= self.max_steps)
 
         obs = self._get_obs()
@@ -156,6 +202,7 @@ class ItWalksEnv(gym.Env):
             "distance_x": curr_x - self.start_x,
             "forward_vel": forward_vel,
             "y_offset": curr_y,
+            **extra_info,
         }
         return obs, reward, terminated, truncated, info
 

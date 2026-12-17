@@ -15,7 +15,7 @@ Every object spawns on a free-floating 6-DoF root joint and can **only actuate i
 ## Highlights
 
 - **Beginner-friendly CleanRL PPO** — The entire RL algorithm lives in one readable PyTorch file ([`src/itwalks/ppo.py`](src/itwalks/ppo.py)): no black-box RL wrappers, no external tracking APIs or accounts required.
-- **URDF + MJCF Hybrid Object Library** — Drop in any standard `.urdf` with a tiny `object.yaml`, or author native MuJoCo `.xml` models.
+- **URDF + MJCF Hybrid Object Library** — Drop in any standard `.urdf` with a tiny `object.yaml` (and optional `reward.py`), or author native MuJoCo `.xml` models.
 - **Built-in Cast of Everyday Objects + Procedural Blobs:**
   - `3d_printer` — shakes its X, Y, and Z axes until it hops
   - `office_chair` — pumps its gas lift, swivel, and backrest to roll on passive casters... then throws itself over
@@ -215,7 +215,7 @@ uv run itwalks import-urdf ./path/to/toaster.urdf --name toaster
 uv run itwalks train toaster
 ```
 
-`import-urdf` copies your URDF into `objects/toaster/model.urdf` and auto-generates `objects/toaster/object.yaml` with PD actuators for every revolute and prismatic joint. See [CONTRIBUTING.md](CONTRIBUTING.md) for tips on tuning masses, friction, and joint limits.
+`import-urdf` copies your URDF into `objects/toaster/model.urdf` and auto-generates `objects/toaster/object.yaml` with actuators for every revolute and prismatic joint. In `object.yaml`, you can also set `spawn_yaw` (degrees around Z) to align your model with `+X`, per-actuator `joint_range` for physical joint limits, or drop in an optional `reward.py` for custom reward & termination logic. See [CONTRIBUTING.md](CONTRIBUTING.md) for tips on tuning masses, friction, and joint limits.
 
 ---
 
@@ -233,6 +233,7 @@ ItWalks/
 ├── src/itwalks/
 │   ├── ppo.py               # Single-file CleanRL-style PyTorch PPO
 │   ├── env.py               # Gymnasium `ItWalksEnv`
+│   ├── rewards.py           # Default & per-object `reward.py` loader
 │   ├── scene_builder.py     # MuJoCo MjSpec solo & multi-lane race compiler
 │   ├── urdf_loader.py       # URDF -> MuJoCo MjSpec loader + importer
 │   ├── blob_generator.py    # Seeded procedural `random_blob_<N>` generator
@@ -254,21 +255,47 @@ Everything PPO does is in [`src/itwalks/ppo.py`](src/itwalks/ppo.py):
 
 ### Reward Function
 
-Defined in [`src/itwalks/env.py`](src/itwalks/env.py) (`ItWalksEnv.step`):
+The default reward lives in [`src/itwalks/rewards.py`](src/itwalks/rewards.py) (`default_reward`) and is called on every step of `ItWalksEnv`:
 
 ```python
-forward_vel = (curr_x - self.prev_x) / self.dt
-ctrl_cost = self.spec_obj.ctrl_cost_weight * float(np.sum(np.square(action)))
-lateral_cost = self.spec_obj.lateral_cost_weight * abs(curr_y)
-reward = float(forward_vel - ctrl_cost - lateral_cost)
+ctrl_cost = ctx.spec.ctrl_cost_weight * float(np.sum(np.square(ctx.action)))
+lateral_cost = ctx.spec.lateral_cost_weight * abs(float(ctx.pos[1]))
+reward = float(ctx.forward_vel - ctrl_cost - lateral_cost)
 ```
 
-- **`forward_vel`**: Speed moving forward along `+X` (m/s).
+- **`forward_vel`**: Center-of-mass speed moving forward along `+X` (m/s).
 - **`ctrl_cost`**: Tiny squared-action penalty (default `ctrl_cost_weight: 0.001`).
 - **`lateral_cost`**: Mild lane-keeping penalty on `|y|` (default `lateral_cost_weight: 0.05`).
-- **No uprightness termination**: Objects are only terminated (`-5.0`) if physics explodes to `NaN`—tipping, rolling, and flipping over are encouraged.
+- **No uprightness termination by default**: Objects are only terminated (`-5.0`) if physics becomes unstable—tipping, rolling, and flipping over are encouraged.
 
 Global defaults live in [`src/itwalks/registry.py`](src/itwalks/registry.py), and any object can override `ctrl_cost_weight` or `lateral_cost_weight` in its `object.yaml` (e.g. `objects/3d_printer/object.yaml`). CleanRL's running return-std reward scaling happens in [`src/itwalks/ppo.py`](src/itwalks/ppo.py) during rollouts.
+
+#### Custom Per-Object Rewards (`reward.py`)
+
+If an object needs a specialized reward or termination rule (for example, upright bipedal walking with smoothness penalties and fall termination), drop a `reward.py` file directly inside `objects/<name>/` defining `compute_reward(ctx)`:
+
+```python
+# objects/<name>/reward.py
+import numpy as np
+from itwalks.rewards import RewardContext
+
+def compute_reward(ctx: RewardContext):
+    fallen = bool(ctx.pos[2] < 0.34 or ctx.upright < 0.60)
+    alive = 0.0 if fallen else 1.0
+    action_rate = 0.025 * float(np.sum(np.square(ctx.action - ctx.prev_action)))
+    reward = (
+        2.5 * min(ctx.forward_vel, 0.8)
+        + alive
+        + 0.8 * max(0.0, ctx.upright)
+        + 0.4 * max(0.0, ctx.heading_cos)
+        - action_rate
+    )
+    return reward, fallen  # or just `reward`, or `(reward, fallen, extra_info_dict)`
+```
+
+- **Auto-discovered**: `ItWalksEnv` automatically loads `objects/<name>/reward.py` if present (or a custom filename via `reward: my_reward.py` in `object.yaml`); otherwise it uses `default_reward`.
+- **Available on `ctx` (`RewardContext`)**: `pos`, `prev_pos`, `forward_vel`, `lateral_vel`, `action`, `prev_action`, `upright`, `heading_cos`, `root_rot`, `joint_pos`, `joint_vel`, `step_count`, `dt`, `start_x`, plus raw `model`, `data`, `obj_slice`, and `spec`.
+- **Return formats**: `float` (reward only), `(reward, terminated)`, or `(reward, terminated, extra_info)`.
 
 ---
 

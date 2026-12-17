@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import struct
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -11,6 +12,88 @@ import numpy as np
 import yaml
 
 from itwalks.registry import ActuatorConfig, ObjectSpec
+
+_MUJOCO_STL_MAX_FACES = 200_000
+_BINARY_STL_DTYPE = np.dtype(
+    [("normal", "<f4", (3,)), ("vertices", "<f4", (3, 3)), ("attr", "<u2")]
+)
+
+
+def _parse_ascii_stl_vertices(raw: bytes) -> np.ndarray | None:
+    """Parse an ASCII STL payload into an (N, 3) float32 triangle soup, or None if invalid."""
+    if b"\x00" in raw:
+        return None
+    text = raw.decode("utf-8", errors="replace")
+
+    coords: list[float] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 4 and parts[0].lower() == "vertex":
+            try:
+                coords.extend((float(parts[1]), float(parts[2]), float(parts[3])))
+            except ValueError:
+                return None
+
+    if not coords or len(coords) % 9 != 0:
+        return None
+    return np.asarray(coords, dtype=np.float32).reshape(-1, 3)
+
+
+def _deduplicate_triangle_soup(verts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Deduplicate (3*F, 3) float32 vertices into flat (uservert, userface) arrays."""
+    # Normalize -0.0 to +0.0 so identical coordinates hash to identical bytes.
+    v_norm = np.ascontiguousarray(verts + np.float32(0.0), dtype=np.float32)
+    v_void = v_norm.view(np.dtype((np.void, 12))).ravel()
+    _, first_idx, inverse = np.unique(v_void, return_index=True, return_inverse=True)
+    unique_verts = v_norm[first_idx]
+    return unique_verts.ravel(), inverse.ravel().astype(np.int32)
+
+
+def _inline_unsupported_stl_meshes(mj_spec: mujoco.MjSpec) -> None:
+    """Inline STL meshes that MuJoCo's built-in stl_decoder rejects (>200k faces or ASCII STL)."""
+    cache: dict[Path, tuple[np.ndarray, np.ndarray]] = {}
+    meshdir = Path(mj_spec.meshdir) if mj_spec.meshdir else None
+
+    for mesh in mj_spec.meshes:
+        if not mesh.file:
+            continue
+        file_path = Path(mesh.file)
+        if file_path.suffix.lower() != ".stl":
+            continue
+        if not file_path.is_absolute() and meshdir is not None:
+            file_path = meshdir / file_path
+        if not file_path.is_file():
+            continue
+
+        cached = cache.get(file_path)
+        if cached is not None:
+            mesh.file = ""
+            mesh.uservert, mesh.userface = cached
+            continue
+
+        raw = file_path.read_bytes()
+        is_binary = False
+        n_faces = 0
+        if len(raw) >= 84:
+            n_faces = struct.unpack_from("<I", raw, 80)[0]
+            is_binary = len(raw) == 84 + n_faces * _BINARY_STL_DTYPE.itemsize
+
+        if is_binary and 1 <= n_faces <= _MUJOCO_STL_MAX_FACES:
+            continue
+
+        if is_binary and n_faces > _MUJOCO_STL_MAX_FACES:
+            tris = np.frombuffer(raw, dtype=_BINARY_STL_DTYPE, offset=84, count=n_faces)
+            verts = np.ascontiguousarray(tris["vertices"].reshape(-1, 3), dtype=np.float32)
+        else:
+            verts = _parse_ascii_stl_vertices(raw)
+            if verts is None:
+                continue
+
+        uservert, userface = _deduplicate_triangle_soup(verts)
+        cache[file_path] = (uservert, userface)
+        mesh.file = ""
+        mesh.uservert = uservert
+        mesh.userface = userface
 
 
 def _prepare_urdf_xml(urdf_text: str) -> str:
@@ -168,6 +251,10 @@ def _apply_actuators_and_physics(
                 f"Available joints: {sorted(joint_by_name.keys())}"
             )
 
+        if act_cfg.joint_range is not None:
+            jnt.limited = mujoco.mjtLimited.mjLIMITED_TRUE
+            jnt.range[:] = [act_cfg.joint_range[0], act_cfg.joint_range[1]]
+
         act = mj_spec.add_actuator()
         act.name = f"act_{act_cfg.joint}"
         act.target = act_cfg.joint
@@ -233,13 +320,15 @@ def load_object_mjspec(spec: ObjectSpec) -> mujoco.MjSpec:
         # Load from string; if assets/meshes exist next to the URDF, set meshdir.
         mj_spec = mujoco.MjSpec.from_string(prepared)
         if base_dir is not None:
-            mj_spec.meshdir = str(base_dir)
+            mj_spec.meshdir = str(base_dir / mj_spec.meshdir) if mj_spec.meshdir else str(base_dir)
+        _inline_unsupported_stl_meshes(mj_spec)
         _apply_actuators_and_physics(mj_spec, spec, urdf_joints=urdf_joints)
         return mj_spec
 
     mj_spec = mujoco.MjSpec.from_string(raw_text)
     if base_dir is not None:
-        mj_spec.meshdir = str(base_dir)
+        mj_spec.meshdir = str(base_dir / mj_spec.meshdir) if mj_spec.meshdir else str(base_dir)
+    _inline_unsupported_stl_meshes(mj_spec)
     _apply_actuators_and_physics(mj_spec, spec, urdf_joints=None)
     return mj_spec
 
@@ -288,7 +377,9 @@ def scaffold_urdf_object(urdf_path: Path, name: str, objects_dir: Path) -> Path:
         "model": "model.urdf",
         "spawn_z": 0.45,
         "friction": [0.9, 0.02, 0.002],
-        "joint_damping": 0.3,
+        "joint_damping": 0.5,
+        "joint_armature": 0.05,
+        "self_collision": False,
         "default_steps": 250000,
         "camera_distance": 2.4,
         "actuators": actuators,

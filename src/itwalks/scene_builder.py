@@ -120,6 +120,9 @@ def _attach_object_to_arena(
     root_body = arena.worldbody.add_body()
     root_body.name = root_body_name
     root_body.pos[:] = [0.0, lane_y, spec.spawn_z]
+    if spec.spawn_yaw != 0.0:
+        half_yaw = 0.5 * np.deg2rad(spec.spawn_yaw)
+        root_body.quat[:] = [np.cos(half_yaw), 0.0, 0.0, np.sin(half_yaw)]
 
     root_joint = root_body.add_freejoint()
     root_joint.name = f"{prefix}root_free"
@@ -158,8 +161,8 @@ def _extract_object_slice(
             continue
         if not jname.startswith(prefix):
             continue
-        jtype = model.jnt_type[jid]
-        if jtype in (mujoco.mjtJoint.mjJNT_HINGE, mujoco.mjtJoint.mjJNT_SLIDE):
+        jtype = int(model.jnt_type[jid])
+        if jtype in (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE)):
             joint_qpos_adrs.append(int(model.jnt_qposadr[jid]))
             joint_qvel_adrs.append(int(model.jnt_dofadr[jid]))
 
@@ -260,9 +263,10 @@ def compute_object_observation(
     qpos_root = data.qpos[obj_slice.root_qpos_adr : obj_slice.root_qpos_adr + 7]
     qvel_root = data.qvel[obj_slice.root_qvel_adr : obj_slice.root_qvel_adr + 6]
 
-    # Root height (z) + local lateral offset (y - lane_y), orientation quaternion, root velocities.
-    local_y = qpos_root[1] - obj_slice.lane_y
-    z = qpos_root[2]
+    # Root CoM height (z) + local lateral offset (y - lane_y), orientation quaternion, root velocities.
+    com = data.subtree_com[obj_slice.root_body_id]
+    local_y = float(com[1]) - obj_slice.lane_y
+    z = float(com[2])
     quat = qpos_root[3:7]
 
     # Projected gravity vector in root frame (helps policy know which way is up/down when flipped).

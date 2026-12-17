@@ -21,6 +21,7 @@ class ActuatorConfig:
     gear: float = 1.0
     forcerange: tuple[float, float] = (-25.0, 25.0)
     ctrlrange: tuple[float, float] | None = None
+    joint_range: tuple[float, float] | None = None
 
 
 @dataclass
@@ -33,7 +34,9 @@ class ObjectSpec:
     format: Literal["urdf", "mjcf"]
     model_path: Path | None = None
     model_xml: str | None = None
+    reward_path: Path | None = None
     spawn_z: float = 0.5
+    spawn_yaw: float = 0.0
     actuators: list[ActuatorConfig] = field(default_factory=list)
     friction: tuple[float, float, float] | None = None
     joint_damping: float | None = None
@@ -68,6 +71,7 @@ def get_objects_dir() -> Path:
 def _parse_actuator(raw: dict) -> ActuatorConfig:
     fr = raw.get("forcerange", [-25.0, 25.0])
     cr = raw.get("ctrlrange")
+    jr = raw.get("joint_range")
     return ActuatorConfig(
         joint=str(raw["joint"]),
         type=raw.get("type", "position"),
@@ -76,6 +80,7 @@ def _parse_actuator(raw: dict) -> ActuatorConfig:
         gear=float(raw.get("gear", 1.0)),
         forcerange=(float(fr[0]), float(fr[1])),
         ctrlrange=(float(cr[0]), float(cr[1])) if cr is not None else None,
+        joint_range=(float(jr[0]), float(jr[1])) if jr is not None else None,
     )
 
 
@@ -106,6 +111,16 @@ def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
         else None
     )
 
+    reward_file = data.get("reward")
+    if reward_file:
+        reward_path: Path | None = (obj_dir / reward_file).resolve()
+        if not reward_path.is_file():
+            raise FileNotFoundError(f"Configured reward file not found: {reward_path}")
+    elif (obj_dir / "reward.py").is_file():
+        reward_path = (obj_dir / "reward.py").resolve()
+    else:
+        reward_path = None
+
     actuators = [_parse_actuator(a) for a in data.get("actuators", [])]
 
     return ObjectSpec(
@@ -114,7 +129,9 @@ def load_object_from_dir(obj_dir: Path) -> ObjectSpec:
         caption=str(data.get("caption", "trying its best to walk")),
         format=fmt,
         model_path=model_path,
+        reward_path=reward_path,
         spawn_z=float(data.get("spawn_z", 0.5)),
+        spawn_yaw=float(data.get("spawn_yaw", 0.0)),
         actuators=actuators,
         friction=friction,
         joint_damping=(

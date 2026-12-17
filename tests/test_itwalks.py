@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import struct
 from pathlib import Path
 
 import mujoco
@@ -41,6 +42,8 @@ def test_object_env_steps_without_nans(object_name: str) -> None:
         assert obs.shape == env.observation_space.shape
         assert np.all(np.isfinite(obs))
         assert env.act_dim >= 1
+        assert len(env.obj_slice.joint_qpos_adrs) >= 1
+        assert len(env.obj_slice.joint_qvel_adrs) == len(env.obj_slice.joint_qpos_adrs)
 
         for step in range(40):
             action = np.sin(np.full(env.act_dim, step * 0.25, dtype=np.float32))
@@ -176,6 +179,122 @@ def test_cleanrl_ppo_smoke_train_and_reload(tmp_path: Path) -> None:
         action = agent.get_deterministic_action(norm_obs).squeeze(0).numpy()
         assert action.shape == (env.act_dim,)
         assert np.all(action >= -1.0) and np.all(action <= 1.0)
+    finally:
+        env.close()
+
+
+def test_urdf_large_binary_and_ascii_stl_meshes_compile(tmp_path: Path) -> None:
+    """STL meshes rejected by MuJoCo's stl_decoder (>200k faces or ASCII) still compile cleanly."""
+    meshes_dir = tmp_path / "stl_bot" / "meshes"
+    meshes_dir.mkdir(parents=True)
+
+    # 1. Binary STL with 200,001 faces (above MuJoCo's 200,000-face limit).
+    # Build a valid closed tetrahedron repeated to exceed 200k faces with minimal distinct vertices.
+    base_tris = np.array(
+        [
+            [[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.1, 0.0]],
+            [[0.0, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, 0.0, 0.1]],
+            [[0.0, 0.0, 0.0], [0.0, 0.0, 0.1], [0.1, 0.0, 0.0]],
+            [[0.1, 0.0, 0.0], [0.0, 0.0, 0.1], [0.0, 0.1, 0.0]],
+        ],
+        dtype=np.float32,
+    )
+    n_faces = 200_004
+    dtype = np.dtype([("normal", "<f4", (3,)), ("vertices", "<f4", (3, 3)), ("attr", "<u2")])
+    records = np.zeros(n_faces, dtype=dtype)
+    records["vertices"] = np.tile(base_tris, (n_faces // 4, 1, 1))
+    large_stl = meshes_dir / "large.stl"
+    with large_stl.open("wb") as f:
+        f.write(b"\x00" * 80)
+        f.write(struct.pack("<I", n_faces))
+        f.write(records.tobytes())
+
+    # 2. ASCII STL tetrahedron (MuJoCo's stl_decoder only supports binary STL).
+    ascii_stl = meshes_dir / "ascii.stl"
+    lines = ["solid tetra"]
+    for tri in base_tris:
+        lines.append("  facet normal 0 0 0")
+        lines.append("    outer loop")
+        for v in tri:
+            lines.append(f"      vertex {v[0]} {v[1]} {v[2]}")
+        lines.append("    endloop")
+        lines.append("  endfacet")
+    lines.append("endsolid tetra")
+    ascii_stl.write_text("\n".join(lines), encoding="utf-8")
+
+    urdf_path = tmp_path / "stl_bot" / "model.urdf"
+    urdf_path.write_text(
+        """<?xml version="1.0"?>
+<robot name="stl_bot">
+  <link name="base">
+    <inertial><mass value="1.0"/><inertia ixx="0.01" iyy="0.01" izz="0.01" ixy="0" ixz="0" iyz="0"/></inertial>
+    <visual><geometry><mesh filename="meshes/large.stl"/></geometry></visual>
+    <collision><geometry><mesh filename="meshes/large.stl"/></geometry></collision>
+  </link>
+  <link name="arm">
+    <inertial><mass value="0.2"/><inertia ixx="0.001" iyy="0.001" izz="0.001" ixy="0" ixz="0" iyz="0"/></inertial>
+    <visual><geometry><mesh filename="meshes/ascii.stl"/></geometry></visual>
+    <collision><geometry><mesh filename="meshes/ascii.stl"/></geometry></collision>
+  </link>
+  <joint name="hinge" type="revolute">
+    <parent link="base"/>
+    <child link="arm"/>
+    <origin xyz="0 0.15 0"/>
+    <axis xyz="0 1 0"/>
+    <limit lower="-1.0" upper="1.0" effort="10" velocity="5"/>
+  </joint>
+</robot>
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "stl_bot" / "object.yaml").write_text(
+        "name: stl_bot\nmodel: model.urdf\nspawn_z: 0.3\n",
+        encoding="utf-8",
+    )
+
+    spec = get_object_spec("stl_bot", objects_dir=tmp_path)
+    env = ItWalksEnv(spec)
+    try:
+        obs, _ = env.reset(seed=0)
+        assert np.all(np.isfinite(obs))
+        obs, reward, _, _, _ = env.step(np.array([0.25], dtype=np.float32))
+        assert np.all(np.isfinite(obs)) and np.isfinite(reward)
+    finally:
+        env.close()
+
+
+def test_per_object_custom_reward_py_is_discovered_and_used(tmp_path: Path) -> None:
+    """An objects/<name>/reward.py overrides the default reward and termination logic."""
+    laptop_urdf = Path("objects/laptop/model.urdf").resolve()
+    dest = scaffold_urdf_object(laptop_urdf, name="custom_rew_laptop", objects_dir=tmp_path)
+
+    # Without reward.py, reward_path is None (falls back to default_reward).
+    spec_default = get_object_spec("custom_rew_laptop", objects_dir=tmp_path)
+    assert spec_default.reward_path is None
+
+    # Adding reward.py auto-enables it on load.
+    (dest / "reward.py").write_text(
+        """from __future__ import annotations
+
+def compute_reward(ctx):
+    return 42.5 + float(ctx.step_count), ctx.step_count >= 2, {"custom_tag": 1.0}
+""",
+        encoding="utf-8",
+    )
+    spec_custom = get_object_spec("custom_rew_laptop", objects_dir=tmp_path)
+    assert spec_custom.reward_path == (dest / "reward.py").resolve()
+
+    env = ItWalksEnv(spec_custom)
+    try:
+        env.reset(seed=0)
+        _, rew1, term1, _, info1 = env.step(np.zeros(env.act_dim, dtype=np.float32))
+        assert rew1 == pytest.approx(43.5)
+        assert not term1
+        assert info1["custom_tag"] == 1.0
+
+        _, rew2, term2, _, _ = env.step(np.zeros(env.act_dim, dtype=np.float32))
+        assert rew2 == pytest.approx(44.5)
+        assert term2
     finally:
         env.close()
 

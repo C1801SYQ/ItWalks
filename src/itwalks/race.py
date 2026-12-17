@@ -75,7 +75,7 @@ def run_race(
     for _ in range(10):
         mujoco.mj_step(model, data)
 
-    start_xs = [float(data.qpos[s.root_qpos_adr]) for s in slices]
+    start_xs = [float(data.subtree_com[s.root_body_id][0]) for s in slices]
     prev_actions = [np.zeros(len(s.actuator_ids), dtype=np.float32) for s in slices]
 
     # Use consistent control step across racers (5 substeps = 50 Hz at dt=0.004).
@@ -116,9 +116,12 @@ def run_race(
 
             if renderer is not None and writer is not None:
                 xs = np.array(
-                    [float(data.qpos[s.root_qpos_adr]) - start_xs[i] for i, s in enumerate(slices)]
+                    [
+                        float(data.subtree_com[s.root_body_id][0]) - start_xs[i]
+                        for i, s in enumerate(slices)
+                    ]
                 )
-                ys = np.array([float(data.qpos[s.root_qpos_adr + 1]) for s in slices])
+                ys = np.array([float(data.subtree_com[s.root_body_id][1]) for s in slices])
 
                 # Smoothly track the race pack center & widen slightly if racers spread out.
                 x_center = float(np.clip(np.mean(xs), -5.0, 60.0))
@@ -156,7 +159,7 @@ def run_race(
         RaceResult(
             name=s.spec.name,
             display_name=s.spec.display_name,
-            distance_x=float(data.qpos[s.root_qpos_adr]) - start_xs[i],
+            distance_x=float(data.subtree_com[s.root_body_id][0]) - start_xs[i],
             trained=policies[i][0] is not None,
         )
         for i, s in enumerate(slices)
